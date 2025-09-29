@@ -1,0 +1,23 @@
+langchain
+langchain-core
+langchain-community
+langchain-openai
+transformers
+torch
+sentence-transformers
+faiss-cpu
+langchain-pinecone
+pinecone-client
+SQLAlchemy
+# psycorg2-binary
+pypdf2
+python-dotenv
+python-docx
+unstructured
+pandas
+openai
+uvicorn[standard]
+fastapi
+Flask
+streamlit
+Jinja2
