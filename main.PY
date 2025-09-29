@@ -1,5 +1,3 @@
-# In main.py
-
 import os
 import shutil
 import streamlit as st
