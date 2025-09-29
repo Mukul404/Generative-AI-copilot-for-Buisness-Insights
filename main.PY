@@ -5,11 +5,12 @@ import shutil
 import streamlit as st
 import logging
 
+# Correctly import the master agent and remove the old rag_chain import
 from src.utils.logging_config import setup_logging
-from src.data_processing.loader import load_pdf, load_word, load_csv, load_directory, load_web
+from src.data_processing.loader import load_pdf, load_word, load_csv, load_web
 from src.data_processing.preprocessing import preprocess_documents
 from src.rag_pipeline.vector_store import create_vector_store
-from src.rag_pipeline.chain import create_rag_chain
+from src.rag_pipeline.chain import create_master_agent
 
 # --- 1. SETUP LOGGING (DO THIS FIRST) ---
 setup_logging()
@@ -23,12 +24,13 @@ DB_PATH = "faiss_index"
 
 st.set_page_config(page_title="Dexteron Prime - AI Copilot", layout="wide")
 st.title("🤖 Generative AI Copilot for Business Insights")
-st.write("Upload documents, add web links, and ask questions about your knowledge base.")
+st.write("Upload documents for document search or ask questions about your connected SQL database.")
 
-# --- 3. SIDEBAR FOR DATA INGESTION ---
+# --- 3. SIDEBAR FOR UNSTRUCTURED DATA INGESTION ---
 
 with st.sidebar:
-    st.header("Build Knowledge Base")
+    st.header("Build Document Knowledge Base")
+    st.info("Process documents here to enable the 'DocumentSearch' tool for the agent.")
 
     # Option for file uploads
     uploaded_files = st.file_uploader(
@@ -40,101 +42,91 @@ with st.sidebar:
     # Option for web URLs
     urls_input = st.text_area("Or add web page URLs (one per line)")
 
-# In main.py (inside the 'with st.sidebar:' block)
+    if st.button("Process Documents"):
+        if not uploaded_files and not urls_input:
+            st.warning("Please upload files or provide URLs to process.")
+        else:
+            with st.spinner("Processing documents... This may take a moment."):
+                all_docs = []
+                
+                # Load from uploaded files
+                if uploaded_files:
+                    if not os.path.exists(UPLOAD_DIR):
+                        os.makedirs(UPLOAD_DIR)
 
-# ... (previous sidebar code) ...
+                    for file in uploaded_files:
+                        file_path = os.path.join(UPLOAD_DIR, file.name)
+                        with open(file_path, "wb") as f:
+                            f.write(file.getbuffer())
+                        
+                        if file.name.endswith(".pdf"):
+                            docs = load_pdf(file_path)
+                        elif file.name.endswith(".docx"):
+                            docs = load_word(file_path)
+                        elif file.name.endswith(".csv"):
+                            docs = load_csv(file_path)
+                        else:
+                            continue
+                        all_docs.extend(docs)
+                    shutil.rmtree(UPLOAD_DIR)
 
-if st.button("Process Data"):
-    if not uploaded_files and not urls_input:
-        st.warning("Please upload files or provide URLs to process.")
-    else:
-        with st.spinner("Processing data... This may take a moment."):
-            # Import the new specific loader functions
-            from src.data_processing.loader import load_pdf, load_word, load_csv, load_web
-            
-            all_docs = []
-            
-            # --- Load from uploaded files ---
-            if uploaded_files:
-                # Create a temporary directory to store files
-                if not os.path.exists(UPLOAD_DIR):
-                    os.makedirs(UPLOAD_DIR)
+                # Load from URLs
+                if urls_input:
+                    urls = [url.strip() for url in urls_input.split('\n') if url.strip()]
+                    url_docs = load_web(urls)
+                    all_docs.extend(url_docs)
 
-                for file in uploaded_files:
-                    file_path = os.path.join(UPLOAD_DIR, file.name)
-                    with open(file_path, "wb") as f:
-                        f.write(file.getbuffer())
-                    
-                    # Call the appropriate loader based on file extension
-                    if file.name.endswith(".pdf"):
-                        docs = load_pdf(file_path)
-                    elif file.name.endswith(".docx"):
-                        docs = load_word(file_path)
-                    elif file.name.endswith(".csv"):
-                        docs = load_csv(file_path)
-                    else:
-                        continue # Skip unsupported file types
-                    
-                    all_docs.extend(docs)
+                # Preprocess and create vector store
+                if all_docs:
+                    processed_chunks = preprocess_documents(all_docs)
+                    create_vector_store(processed_chunks, DB_PATH)
+                    st.success("Document knowledge base built successfully!")
+                    st.session_state.is_ready = True
+                else:
+                    st.error("No valid documents found to process.")
 
-                logger.info(f"Loaded {len(all_docs)} documents from files.")
-                # Clean up the temporary directory after processing
-                shutil.rmtree(UPLOAD_DIR)
-
-            # --- Load from URLs ---
-            if urls_input:
-                urls = [url.strip() for url in urls_input.split('\n') if url.strip()]
-                url_docs = load_web(urls) # Use the renamed function
-                all_docs.extend(url_docs)
-                logger.info(f"Loaded {len(url_docs)} documents from URLs.")
-
-            # --- Preprocess and create vector store (this part remains the same) ---
-            if all_docs:
-                processed_chunks = preprocess_documents(all_docs)
-                create_vector_store(processed_chunks, DB_PATH)
-                st.success("Knowledge base built successfully!")
-                st.session_state.is_ready = True
-            else:
-                st.error("No valid data found to process.")
-# --- 4. CACHE THE RAG CHAIN ---
+# --- 4. CACHE AND LOAD THE MASTER AGENT ---
 
 @st.cache_resource
-def load_rag_chain():
-    """Load the RAG chain once and cache it for reuse."""
-    if os.path.exists(DB_PATH):
-        logger.info("Loading cached RAG chain.")
-        return create_rag_chain()
-    return None
+def load_agent():
+    """Load the master agent once and cache it for reuse."""
+    logger.info("Loading master agent.")
+    return create_master_agent()
 
-rag_chain = load_rag_chain()
+# Load the agent that can use both SQL and Vector Store tools
+agent = load_agent()
 
 # --- 5. MAIN CHAT INTERFACE ---
 
 st.header("Ask a Question")
 
-# Initialize chat history in session state
+# Initialize chat history
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
-# Display chat messages from history
+# Display chat messages
 for message in st.session_state.messages:
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
 
 # React to user input
-if prompt := st.chat_input("What is your question?"):
-    # Add user message to chat history
+if prompt := st.chat_input("e.g., 'What were the Q2 sales?' or 'Summarize the annual report.'"):
+    # Add user message to history
     st.session_state.messages.append({"role": "user", "content": prompt})
-    # Display user message in chat message container
     with st.chat_message("user"):
         st.markdown(prompt)
 
-    # Check if the RAG chain is ready
-    if rag_chain:
+    # Check if the agent is ready
+    if agent:
         with st.chat_message("assistant"):
             with st.spinner("Thinking..."):
-                response = rag_chain.invoke(prompt)
-                st.markdown(response)
-                st.session_state.messages.append({"role": "assistant", "content": response})
+                # Agents expect a dictionary input with the key "input"
+                response = agent.invoke({"input": prompt})
+                
+                # The agent's final answer is in the "output" key
+                answer = response.get('output', 'Sorry, I encountered an issue.')
+                
+                st.markdown(answer)
+                st.session_state.messages.append({"role": "assistant", "content": answer})
     else:
-        st.warning("Please build the knowledge base in the sidebar before asking questions.")
+        st.warning("The agent is not available. Please check the application setup.")
